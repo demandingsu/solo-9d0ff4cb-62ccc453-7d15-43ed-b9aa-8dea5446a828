@@ -73,6 +73,34 @@
   .meta { font-size: 12.5px; color: #4a5568; margin-bottom: 8px; }
   #error { color: var(--accent); font-size: 13px; min-height: 18px; margin-top: 8px; }
   code { background: #edf2f7; padding: 1px 5px; border-radius: 4px; }
+  /* 穿综上机单 */
+  .drawin-grid { display: grid; grid-template-columns: minmax(0, auto) minmax(0, 1fr); gap: 18px; align-items: start; }
+  @media (max-width: 1100px) { .drawin-grid { grid-template-columns: 1fr; } }
+  table.sample td { width: 24px; height: 24px; font-size: 10px; }
+  table.sample td.pinned { outline: 3px solid #d69e2e; outline-offset: -3px; }
+  table.sample td.pinned::after {
+    content: "保"; position: absolute; right: 0; top: 0;
+    font-size: 8px; line-height: 10px; color: #744210;
+    background: #f6e05e; border-radius: 0 0 0 4px; padding: 0 2px;
+  }
+  table.sample td.changed { box-shadow: inset 0 0 0 3px var(--accent); z-index: 1; }
+  .assign-row { display: flex; flex-wrap: wrap; gap: 8px; }
+  .assign-row .field label { font-size: 11px; text-align: center; }
+  .assign-row select { width: 64px; padding: 3px 4px; font-size: 12px; }
+  .plan-box { font-size: 13px; line-height: 1.75; }
+  .plan-box .plan-title { font-weight: 600; margin-top: 8px; color: #2d3748; }
+  .plan-box .cell-chip {
+    display: inline-block; margin: 1px 3px; padding: 0 6px;
+    background: #fff5f5; border: 1px solid #feb2b2; border-radius: 4px;
+    font-family: ui-monospace, monospace; font-size: 12px; color: #9b2c2c;
+  }
+  .plan-box .frame-chip {
+    display: inline-block; margin: 1px 3px; padding: 0 7px;
+    background: #ebf8ff; border: 1px solid #90cdf4; border-radius: 10px;
+    font-size: 12px; color: #2b6cb0;
+  }
+  .ok-msg { color: #2f855a; font-weight: 600; }
+  .no-msg { color: var(--accent); font-weight: 600; }
 </style>
 </head>
 <body>
@@ -137,11 +165,46 @@
   </div>
 </div>
 
+<div class="card" id="drawin-card" style="display:none;">
+  <strong>穿综上机单</strong>
+  <span class="badge" id="sample-badge"></span>
+  <div class="hint">
+    把<strong>当前窗口</strong>当作样片（最多 {{ max_sample_rows }} 纬 × {{ max_sample_cols }} 经）。
+    每根经线穿一片综框，同框经线每纬同起同落。先填可用综框数（最多 {{ max_frames }}）、
+    已穿经线的框号，再点击样片格标出<strong>必须保留</strong>的格，然后排单；
+    方案给出每根经线穿哪片框、每纬提哪些框和要改的格，确认后才写回布面。
+  </div>
+  <div class="row" style="margin-top:10px; align-items:end;">
+    <div class="field">
+      <label for="frames">可用综框数（1–{{ max_frames }}）</label>
+      <input id="frames" type="number" value="2" min="1" max="{{ max_frames }}" style="width:80px;">
+    </div>
+    <button id="plan-btn" type="button">排单（最少改格）</button>
+    <button id="apply-btn" class="danger" type="button" disabled>确认写回样片</button>
+    <span id="drawin-msg" style="font-size:13px;"></span>
+  </div>
+  <div class="drawin-grid" style="margin-top:12px;">
+    <div>
+      <div class="meta" style="margin:0 0 4px;">已穿经线的框号（未穿的列留“未穿”；框号随综框数）：</div>
+      <div class="assign-row" id="assign-row"></div>
+      <div class="meta" style="margin:10px 0 4px;">样片预览（点击格子切换“必须保留”；黄框=保留，红框=清单要改）：</div>
+      <div id="sample-host"></div>
+    </div>
+    <div id="plan-result" class="plan-box"></div>
+  </div>
+</div>
+
 <script>
 const $ = (id) => document.getElementById(id);
 let fabric = null;
 let view = { r0: 0, c0: 0 };
 let logs = [];
+
+// 穿综上机单状态
+let lastView = null;          // 最近一次 /api/view 返回（样片即当前窗口）
+let pinned = new Set();       // 必须保留的样片格，键 "i,j"（样片相对坐标）
+let assignMap = {};           // 已穿经线框号：{样片列号 j: 框号 0 基}
+let planResult = null;        // 最近一次可行排单结果（用于样片高亮）
 
 function showError(msg) { $("error").textContent = msg || ""; }
 
@@ -184,8 +247,16 @@ $("setup-form").addEventListener("submit", async (ev) => {
     logs = [];
     view = { r0: 0, c0: 0 };
     $("r0").value = 0; $("c0").value = 0;
+    // 换布：清空上一块布的排单状态
+    lastView = null;
+    pinned = new Set();
+    assignMap = {};
+    planResult = null;
+    $("plan-result").innerHTML = "";
+    $("apply-btn").disabled = true;
     $("nav-card").style.display = "";
     $("work").style.display = "";
+    $("drawin-card").style.display = "";
     await refresh();
   } catch (err) {
     showError(err.message);
@@ -285,16 +356,31 @@ async function refresh() {
       rows: Number($("vrows").value), cols: Number($("vcols").value),
     });
     const data = await api("/api/view?" + params.toString());
+    const key = windowKeyOf(data.window);
+    if (lastView && key !== windowKeyOf(lastView.window)) {
+      // 窗口（样片）换了：保留标记与穿框指定按旧样片坐标，一律重置
+      pinned = new Set();
+      assignMap = {};
+      planResult = null;
+      $("plan-result").innerHTML = "";
+      $("apply-btn").disabled = true;
+    }
+    lastView = data;
     view = { r0: data.window.r0, c0: data.window.c0 };
     $("r0").value = view.r0; $("c0").value = view.c0;
     renderGrid(data);
     renderSegments(data);
+    renderDrawin();
     const info = await api("/api/fabric");
     fabric = info.fabric;
     updateMeta();
   } catch (err) {
     showError(err.message);
   }
+}
+
+function windowKeyOf(w) {
+  return [w.r0, w.c0, w.r1, w.c1].join(",");
 }
 
 $("grid-host").addEventListener("click", async (ev) => {
@@ -313,6 +399,196 @@ $("grid-host").addEventListener("click", async (ev) => {
     await refresh();
   } catch (err) {
     showError(err.message);
+  }
+});
+
+// ------------------------------------------------------------------ //
+// 穿综上机单
+// ------------------------------------------------------------------ //
+const SAMPLE_MAX_ROWS = {{ max_sample_rows }};
+const SAMPLE_MAX_COLS = {{ max_sample_cols }};
+const MAX_FRAMES_JS = {{ max_frames }};
+
+function invalidatePlan() {
+  planResult = null;
+  $("apply-btn").disabled = true;
+  $("plan-result").innerHTML = "";
+}
+
+function renderDrawin() {
+  if (!lastView) return;
+  const w = lastView.window;
+  const rows = w.r1 - w.r0;
+  const cols = w.c1 - w.c0;
+  const sizeOk = rows <= SAMPLE_MAX_ROWS && cols <= SAMPLE_MAX_COLS;
+  $("sample-badge").textContent =
+    `样片 ${rows} 纬 × ${cols} 经（布面行 ${w.r0}–${w.r1 - 1}，列 ${w.c0}–${w.c1 - 1}）`;
+  $("plan-btn").disabled = !sizeOk;
+  $("drawin-msg").textContent = sizeOk
+    ? ""
+    : `当前窗口 ${rows} 纬 × ${cols} 经，超过样片上限 ${SAMPLE_MAX_ROWS}×${SAMPLE_MAX_COLS}，请把窗口行数/列数调小后再排单`;
+  $("drawin-msg").style.color = sizeOk ? "" : "var(--accent)";
+
+  // 每列一个“已穿框号”下拉
+  const F = Math.min(MAX_FRAMES_JS, Number($("frames").value) || 1);
+  let assignHtml = "";
+  for (let j = 0; j < cols; j++) {
+    let opts = `<option value="">未穿</option>`;
+    for (let f = 0; f < F; f++) {
+      opts += `<option value="${f}"${assignMap[j] === f ? " selected" : ""}>框${f + 1}</option>`;
+    }
+    assignHtml +=
+      `<div class="field"><label>经线列 ${w.c0 + j}</label>` +
+      `<select class="assign-select" data-j="${j}">${opts}</select></div>`;
+  }
+  $("assign-row").innerHTML = assignHtml;
+
+  // 样片预览小表格：保留格黄框、清单改格红框
+  const changeSet = new Set();
+  if (planResult && planResult.feasible) {
+    for (const ch of planResult.changes) changeSet.add(ch.r + "," + ch.c);
+  }
+  let html = '<table class="grid sample"><thead><tr><th class="rowhead">纬\\经</th>';
+  for (let j = 0; j < cols; j++) html += `<th>${w.c0 + j}</th>`;
+  html += "</tr></thead><tbody>";
+  lastView.cells.forEach((row, i) => {
+    html += `<tr><th class="rowhead">${w.r0 + i}</th>`;
+    row.forEach((v, j) => {
+      const cls = ["v" + v];
+      if (pinned.has(i + "," + j)) cls.push("pinned");
+      if (changeSet.has(i + "," + j)) cls.push("changed");
+      html += `<td class="${cls.join(" ")}" data-i="${i}" data-j="${j}"` +
+        ` title="(${w.r0 + i}, ${w.c0 + j}) 值=${v}${pinned.has(i + "," + j) ? "（必须保留）" : ""}"></td>`;
+    });
+    html += "</tr>";
+  });
+  html += "</tbody></table>";
+  $("sample-host").innerHTML = html;
+}
+
+function renderPlanResult(data) {
+  const w = data.window;
+  if (!data.feasible) {
+    $("plan-result").innerHTML =
+      `<div class="no-msg">无解：${data.reason}</div>` +
+      `<div class="hint">当前布面照旧，可调整综框数、已穿框号或保留格后重新排单。</div>`;
+    return;
+  }
+  const parts = [];
+  parts.push(`<div class="plan-title">① 穿框清单（每根经线穿哪片框）</div>`);
+  parts.push("<div>" + data.assignment.map((f, j) =>
+    `<span class="frame-chip">经 ${w.c0 + j} → 框 ${f + 1}</span>`).join("") + "</div>");
+
+  parts.push(`<div class="plan-title">② 提综清单（每纬提哪些框；同框同起同落）</div>`);
+  for (let i = 0; i < w.rows; i++) {
+    const up = [];
+    data.lifts.forEach((lf, f) => { if (lf && lf[i] === 1) up.push(f + 1); });
+    parts.push(`<div>纬 ${w.r0 + i}：${up.length
+      ? "提起 " + up.map(f => `<span class="frame-chip">框 ${f}</span>`).join("")
+      : '<span class="none">全部落下</span>'}</div>`);
+  }
+
+  parts.push(`<div class="plan-title">③ 要改的格（最少 ${data.change_count} 格，红框已标在样片上）</div>`);
+  if (data.changes.length) {
+    parts.push("<div>" + data.changes.map(ch =>
+      `<span class="cell-chip">(${w.r0 + ch.r}, ${w.c0 + ch.c}) ${ch.from}→${ch.to}</span>`
+    ).join("") + "</div>");
+  } else {
+    parts.push('<div class="ok-msg">无需改格：当前样片已满足穿综约束，可直接上机。</div>');
+  }
+  parts.push('<div class="hint" style="margin-top:8px;">点“确认写回样片”后，这些改格会写回布面原位置，并按改后布面重查该处浮线；样片外的试改保留。' +
+    "若确认时已换布或样片任一格变化，将拒绝写回并要求重新排单。</div>");
+  $("plan-result").innerHTML = parts.join("");
+}
+
+$("frames").addEventListener("change", () => {
+  const F = Math.min(MAX_FRAMES_JS, Number($("frames").value) || 1);
+  for (const j of Object.keys(assignMap)) {
+    if (assignMap[j] >= F) delete assignMap[j];
+  }
+  invalidatePlan();
+  renderDrawin();
+});
+
+$("assign-row").addEventListener("change", (ev) => {
+  const sel = ev.target.closest("select.assign-select");
+  if (!sel) return;
+  const j = Number(sel.dataset.j);
+  if (sel.value === "") delete assignMap[j];
+  else assignMap[j] = Number(sel.value);
+  invalidatePlan();
+  renderDrawin();
+});
+
+$("sample-host").addEventListener("click", (ev) => {
+  const td = ev.target.closest("td");
+  if (!td) return;
+  const key = td.dataset.i + "," + td.dataset.j;
+  if (pinned.has(key)) pinned.delete(key);
+  else pinned.add(key);
+  invalidatePlan();
+  renderDrawin();
+});
+
+$("plan-btn").addEventListener("click", async () => {
+  showError("");
+  if (!lastView) return;
+  const w = lastView.window;
+  const rows = w.r1 - w.r0;
+  const cols = w.c1 - w.c0;
+  if (rows > SAMPLE_MAX_ROWS || cols > SAMPLE_MAX_COLS) {
+    showError(`样片最多 ${SAMPLE_MAX_ROWS} 纬 × ${SAMPLE_MAX_COLS} 经，请先调小窗口`);
+    return;
+  }
+  try {
+    const data = await api("/api/drawin/plan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        r0: w.r0, c0: w.c0, rows, cols,
+        frames: Number($("frames").value),
+        assignments: assignMap,
+        pinned: [...pinned].map(k => k.split(",").map(Number)),
+      }),
+    });
+    planResult = data.feasible ? data : null;
+    renderPlanResult(data);
+    renderDrawin();
+    $("apply-btn").disabled = !data.feasible;
+  } catch (err) {
+    showError(err.message);
+  }
+});
+
+$("apply-btn").addEventListener("click", async () => {
+  showError("");
+  $("apply-btn").disabled = true;
+  try {
+    const data = await api("/api/drawin/apply", { method: "POST" });
+    const segs = [...data.segments.horizontal, ...data.segments.vertical];
+    const written = data.applied.length
+      ? data.applied.map(a => `(${a.r}, ${a.c}) ${a.from}→${a.to}`).join("，")
+      : "无";
+    logs.unshift(
+      `<div class="entry"><div>穿综单确认写回 ${data.applied.length} 格：${written}</div>` +
+      `<div>· 按改后布面重查该处浮线：相交超限段 ${segs.length} 段</div></div>`
+    );
+    $("log").innerHTML = logs.join("");
+    planResult = null;
+    $("plan-result").innerHTML =
+      `<div class="ok-msg">已写回 ${data.applied.length} 格到样片原位置；按改后布面重查该处浮线，相交超限段 ${segs.length} 段：</div>` +
+      (segs.length
+        ? '<div class="seg-list" style="margin-top:6px;">' + segs.map(s => `<div>${segText(s)}</div>`).join("") + "</div>"
+        : '<div class="none">该处没有相交的超限段</div>');
+    await refresh();
+  } catch (err) {
+    // 过期拒绝（换布 / 样片变化 / 无排单）：后端未动布面，提示重新排单
+    showError(err.message);
+    planResult = null;
+    $("apply-btn").disabled = true;
+    $("plan-result").innerHTML =
+      `<div class="no-msg">${err.message}</div><div class="hint">当前布面照旧，请重新排单。</div>`;
+    await refresh();
   }
 });
 </script>
